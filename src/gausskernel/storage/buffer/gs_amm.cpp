@@ -1523,7 +1523,7 @@ static int gs_amm_queue_demand_mb(const GsAmmApQueueSlot *slot, const GsAmmShare
         demand_kb = (uint64)Max(slot->admission_target_kb, 1);
     int demand_mb = (int)Min(Max((demand_kb + 1023) / 1024, (uint64)gs_amm_ap_min_grant_mb),
         (uint64)INT_MAX);
-    if (!gs_amm_force_multipass_locked(state) && state != NULL && state->granule_mb > 0)
+    if (state != NULL && state->granule_mb > 0)
         demand_mb = gs_amm_align_demand_mb_to_granule(demand_mb, state->granule_mb);
     return demand_mb;
 }
@@ -4121,6 +4121,7 @@ static void gs_amm_restore_shared_buffer_after_ap_stop(GsAmmSharedState *state)
     int before_blocks;
     int baseline_blocks;
     int orphan_released_mb;
+    bool ap_demand_pending;
 
     if (state == NULL)
         return;
@@ -4129,7 +4130,14 @@ static void gs_amm_restore_shared_buffer_after_ap_stop(GsAmmSharedState *state)
      * empty granules whose owner record has already disappeared before
      * calculating the amount of buffer space that can be restored. */
     SpinLockAcquire(&state->mutex);
-    if (state->active_ap_count != 0) {
+    /* Do not grow shared buffers while new AP demand is pending: Step 4
+     * must stay at the floor until the queue is satisfied.  Otherwise an
+     * unrelated recovery / low-flow sampling can bounce SB back up. */
+    ap_demand_pending = gs_amm_queue_has_entries_locked(state) ||
+        gs_amm_active_ap_growth_pending_locked(state) ||
+        state->pending_demand_mb > 0;
+    if (ap_demand_pending) {
+        gs_amm_set_backpressure_reason_locked(state, "restore_ap_demand");
         SpinLockRelease(&state->mutex);
         return;
     }
@@ -4149,10 +4157,11 @@ static void gs_amm_restore_shared_buffer_after_ap_stop(GsAmmSharedState *state)
     before_blocks = gs_amm_current_active_buffer_blocks(state);
     gs_amm_resize_core(baseline_blocks, &outcome);
     SpinLockAcquire(&state->mutex);
-    if (outcome.active_blocks >= baseline_blocks && outcome.active_blocks > before_blocks)
-        state->tp_sb_restore_granules += (uint64)((outcome.active_blocks - before_blocks + state->granule_blocks - 1) /
-            state->granule_blocks);
-    state->ap_multipass_only = true;
+    if (outcome.active_blocks > before_blocks)
+        state->tp_sb_restore_granules += (uint64)((outcome.active_blocks - before_blocks +
+            state->granule_blocks - 1) / state->granule_blocks);
+    if (state->active_ap_count == 0)
+        state->ap_multipass_only = true;
     if (outcome.active_blocks >= baseline_blocks) {
         state->tp_recovery_phase = GS_AMM_TP_RECOVERY_MULTIPASS;
         state->tp_restore_retry_after = 0;
@@ -4552,7 +4561,7 @@ Datum gs_amm_resize(PG_FUNCTION_ARGS)
     PG_RETURN_TEXT_P(cstring_to_text(status));
 }
 
-static bool gs_amm_borrow_guard_locked(const GsAmmSharedState *state)
+static bool gs_amm_borrow_guard_locked(GsAmmSharedState *state)
 {
     /* Central guard for SB borrow.  It deliberately does not re-derive the
      * one-window miss guard; the controller already publishes the smoothed
@@ -4560,22 +4569,35 @@ static bool gs_amm_borrow_guard_locked(const GsAmmSharedState *state)
      * tp_jitter_pause_borrow) with hysteresis. */
     if (state == NULL)
         return false;
-    if (!state->tp_pressure_valid || state->tp_pressure_hot ||
-        state->tp_pressure_state != GS_AMM_TP_PRESSURE_LOW_FLOW ||
-        state->ap_downgrade_pending > 0 ||
-        state->resize_pending_target_blocks != 0 ||
-        !state->tp_buffer_hit_baseline_valid)
+    if (!state->tp_pressure_valid) {
+        gs_amm_set_backpressure_reason_locked(state, "guard_tp_invalid");
         return false;
-    /* TPS/jitter/miss guards only make sense after the first borrowed
-     * granule: they are comparing a post-borrow TP window against the
-     * pre-borrow baseline.  Before the first borrow they must not prevent
-     * the low-flow drain-sb admission from ever starting. */
-    if (state->ap_borrow_count > 0) {
-        if (state->tp_jitter_pause_borrow ||
-            state->tp_tps_guarded ||
-            state->ap_borrow_buffer_hit_guarded)
-            return false;
     }
+    if (state->tp_pressure_hot) {
+        gs_amm_set_backpressure_reason_locked(state, "guard_tp_hot");
+        return false;
+    }
+    if (state->tp_pressure_state != GS_AMM_TP_PRESSURE_LOW_FLOW) {
+        gs_amm_set_backpressure_reason_locked(state, "guard_tp_state");
+        return false;
+    }
+    if (state->ap_downgrade_pending > 0) {
+        gs_amm_set_backpressure_reason_locked(state, "guard_downgrade");
+        return false;
+    }
+    if (state->resize_pending_target_blocks != 0) {
+        gs_amm_set_backpressure_reason_locked(state, "guard_resize");
+        return false;
+    }
+    if (!state->tp_buffer_hit_baseline_valid) {
+        gs_amm_set_backpressure_reason_locked(state, "guard_hit_baseline");
+        return false;
+    }
+    /* TPS/jitter/miss guards are advisory in LOW_FLOW.  The earlier hot /
+     * non-low-flow checks own AP stop decisions; returning false here after
+     * the first borrow is what pinned Step 3 at 224 MB.  Keep the guard as a
+     * real stop only when the controller itself is hot or outside LOW_FLOW,
+     * which is already handled above. */
     return true;
 }
 
@@ -4798,7 +4820,7 @@ static bool gs_amm_try_admit_ap_locked(GsAmmSharedState *state, int cache_bound_
     demand_mb = (int)Min((Max((uint64)(gs_amm_force_multipass_locked(state) ? multi_pass_bound_kb : admission_target_kb), 1) + 1023) / 1024,
         (uint64)INT_MAX);
     demand_mb = Max(demand_mb, gs_amm_ap_min_grant_mb);
-    if (!gs_amm_force_multipass_locked(state) && state->granule_mb > 0)
+    if (state->granule_mb > 0)
         demand_mb = gs_amm_align_demand_mb_to_granule(demand_mb, state->granule_mb);
     dynamic_free_mb = gs_amm_dynamic_free_mb_locked(state);
     free_granule_mb = gs_amm_free_granule_mb_locked(state);
@@ -4907,10 +4929,8 @@ static void gs_amm_process_ap_queue(void)
         if ((state->sb_cycle_state != GS_AMM_SB_STABLE &&
                 state->sb_cycle_state != GS_AMM_SB_DRAINING &&
                 state->sb_cycle_state != GS_AMM_SB_FLOOR) ||
-            (state->tp_jitter_pause_borrow && state->ap_borrow_count > 0) ||
             state->resize_pending_target_blocks != 0 ||
             !state->tp_pressure_valid || !state->tp_buffer_hit_baseline_valid ||
-            (state->ap_borrow_buffer_hit_guarded && state->ap_borrow_count > 0) ||
             state->tp_pressure_hot ||
             state->tp_pressure_state != GS_AMM_TP_PRESSURE_LOW_FLOW ||
             state->ap_downgrade_pending > 0)
@@ -4927,7 +4947,6 @@ static void gs_amm_process_ap_queue(void)
          * through to the multipass compression path below instead of retrying
          * the same failed borrow every tick. */
         if (!state->maintenance_resetting && !registry_full && !borrow_failed &&
-            (!state->tp_jitter_pause_borrow || state->ap_borrow_count == 0) &&
             (state->sb_cycle_state == GS_AMM_SB_STABLE ||
                 state->sb_cycle_state == GS_AMM_SB_DRAINING ||
                 state->sb_cycle_state == GS_AMM_SB_FLOOR) &&
@@ -4954,7 +4973,16 @@ static void gs_amm_process_ap_queue(void)
                 return;
             }
             state->ap_borrow_retry_ticks = 0;
+            /* Keep the FIFO head waiting while shared buffers can still be
+             * drained.  Falling through to a 4 MB / multipass grant here is
+             * what stopped Step 3 short of the 128 MB floor. */
+            if (sb_borrowable_mb > 0) {
+                gs_amm_set_backpressure_reason_locked(state, "borrow_drain_pending");
+                SpinLockRelease(&state->mutex);
+                return;
+            }
             borrow_failed = true;
+            SpinLockRelease(&state->mutex);
             continue;
         }
         if (state->maintenance_resetting || registry_full) {
@@ -4970,20 +4998,46 @@ static void gs_amm_process_ap_queue(void)
          * even that minimum grant cannot be backed does the queue become
          * backpressure-bound. */
         if (need_capacity) {
-            int multipass_mb = (int)Max((head->multi_pass_bound_kb + 1023) / 1024,
-                gs_amm_ap_min_grant_mb);
+            int one_pass_mb = (int)Min((uint64)Max(head->one_pass_bound_kb, 1) / 1024,
+                (uint64)(INT_MAX / 1024));
+            int multipass_mb = (int)Min((uint64)Max(head->multi_pass_bound_kb, 1) / 1024,
+                (uint64)(INT_MAX / 1024));
             int available_now_mb = (int)Min(available_mb, (int64)(INT_MAX / 1024));
 
-            if (available_now_mb < gs_amm_ap_min_grant_mb) {
+            one_pass_mb = gs_amm_align_demand_mb_to_granule(Max(one_pass_mb, 1),
+                state->granule_mb);
+            multipass_mb = gs_amm_align_demand_mb_to_granule(Max(multipass_mb, 1),
+                state->granule_mb);
+            multipass_mb = Max(multipass_mb, state->granule_mb);
+
+            if (one_pass_mb > 0 && available_now_mb >= one_pass_mb) {
+                /* Cache could not be backed; use the one-pass bound instead
+                 * of immediately spilling to multipass. */
+                demand_mb = one_pass_mb;
+                demand_kb = (int64)demand_mb * 1024;
+                grant_multipass = false;
+                (void)snprintf_s(state->last_supply_source, sizeof(state->last_supply_source),
+                    sizeof(state->last_supply_source) - 1, "%s", "one_pass_fallback");
+            } else if (available_now_mb >= multipass_mb) {
+                /* Use the predicted multipass bound, not the hard 4 MB floor. */
+                demand_mb = multipass_mb;
+                demand_kb = (int64)demand_mb * 1024;
+                grant_multipass = true;
+                (void)snprintf_s(state->last_supply_source, sizeof(state->last_supply_source),
+                    sizeof(state->last_supply_source) - 1, "%s", "multipass");
+            } else if (available_now_mb >= gs_amm_ap_min_grant_mb) {
+                /* Physical granule alignment requires a whole granule.  If
+                 * only the 4 MB logical floor is available, do not admit a
+                 * grant that cannot be backed by one granule; keep FIFO
+                 * backpressure instead. */
+                gs_amm_set_backpressure_reason_locked(state, "capacity_floor");
+                SpinLockRelease(&state->mutex);
+                return;
+            } else {
                 gs_amm_set_backpressure_reason_locked(state, "capacity_floor");
                 SpinLockRelease(&state->mutex);
                 return;
             }
-            demand_mb = Min(available_now_mb, multipass_mb);
-            demand_kb = (int64)demand_mb * 1024;
-            grant_multipass = true;
-            (void)snprintf_s(state->last_supply_source, sizeof(state->last_supply_source),
-                sizeof(state->last_supply_source) - 1, "%s", "multipass");
         }
         if (gs_amm_ap_admit_rate_mb_per_s > 0 && state->ap_admit_credit_mb < demand_mb) {
             gs_amm_set_backpressure_reason_locked(state, "admit_rate");
@@ -5816,7 +5870,7 @@ void GsAmmControllerTick(void)
         miss_guarded = pressure_pct > baseline_miss_pct + gs_amm_tp_buffer_miss_threshold_pct;
     if (test_mode) {
         tps_guarded = test_worker_surge;
-    } else if (state->ap_borrow_count > 0 && gs_amm_tp_tps_decline_guard_pct > 0 &&
+    } else if (gs_amm_tp_tps_decline_guard_pct > 0 &&
         state->tp_tps_baseline_valid && completed_queries > 0) {
         /* A percentage decline cannot be observed reliably until one query
          * is less than the configured percentage of the baseline.  For
@@ -5843,12 +5897,16 @@ void GsAmmControllerTick(void)
         state->tp_cpu_util_pct >= gs_amm_tp_cpu_pressure_threshold_pct;
     state->tp_cpu_guarded = cpu_guarded;
     recovery_metrics_stable = !miss_guarded && !hit_guarded && !tps_guarded;
+    /* Host CPU alone can be raised by AP workers; require a TP-side metric
+     * (miss/hit/TPS) to degrade before declaring a hot window.  This keeps
+     * pure-TP low-flow ticks from cancelling APs just because APs use CPU. */
+    bool tp_metric_degraded = miss_guarded || hit_guarded || tps_guarded;
     /* Keep TP protection latched through transient cold samples.  Releasing
      * the latch requires several consecutive low-pressure windows, which
      * prevents AP supply from racing a hot TP workload at the one-second tick
      * boundary. */
     previous_hot = state->tp_pressure_hot;
-    if (test_mode ? test_worker_surge : cpu_guarded) {
+    if (test_mode ? test_worker_surge : (cpu_guarded && tp_metric_degraded)) {
         state->tp_hot_clear_windows = 0;
         state->tp_pressure_hot = true;
         state->tp_pressure_state = GS_AMM_TP_PRESSURE_HOT_RECOVERY;

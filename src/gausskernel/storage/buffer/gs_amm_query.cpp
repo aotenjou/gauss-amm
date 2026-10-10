@@ -31,6 +31,7 @@
 #include "utils/timestamp.h"
 #include "utils/tuplesort.h"
 #include "utils/workmem_xgb_v5_model.h"
+#include "utils/workmem_xgb_v6_model.h"
 
 extern uint64 pg_relation_perm_table_size(Relation rel);
 extern uint64 pg_relation_table_size(Relation rel);
@@ -38,7 +39,10 @@ extern uint64 pg_relation_table_size(Relation rel);
 typedef struct GsAmmWorkMemFeatureContext {
     MethodPlanWalkerContext base;
     MemTuneWorkMemFeaturesV5 features;
+    MemTuneWorkMemFeaturesV6 features_v6;
     double max_plan_rows;
+    double max_node_bytes;
+    double total_plan_bytes;
     int max_plan_dop;
     bool has_memory_intensive_node;
 } GsAmmWorkMemFeatureContext;
@@ -388,41 +392,137 @@ static double gs_amm_nonnegative_finite(double value)
 static bool gs_amm_workmem_feature_walker(Node *node, GsAmmWorkMemFeatureContext *ctx)
 {
     MemTuneWorkMemFeaturesV5 &features = ctx->features;
+    MemTuneWorkMemFeaturesV6 &features_v6 = ctx->features_v6;
 
     if (node == NULL)
         return false;
 
     if (IsPlanNode(node)) {
         Plan *plan = (Plan *)node;
+        double node_bytes;
+
         features.plan_node_count += 1.0;
+        features_v6.plan_node_count += 1.0;
+
+        if (isfinite(plan->plan_rows) && plan->plan_rows >= 0.0) {
+            node_bytes = plan->plan_rows * (double)Max(plan->plan_width, 0);
+            if (isfinite(ctx->total_plan_bytes))
+                ctx->total_plan_bytes += node_bytes;
+            else
+                ctx->total_plan_bytes = node_bytes;
+            if (!isfinite(ctx->max_node_bytes) || node_bytes > ctx->max_node_bytes)
+                ctx->max_node_bytes = node_bytes;
+        }
 
         switch (nodeTag(node)) {
             case T_HashJoin:
             case T_VecHashJoin:
                 features.hash_join_nodes += 1.0;
+                features_v6.hash_join_nodes += 1.0;
                 ctx->has_memory_intensive_node = true;
+                {
+                    Plan *build_plan = innerPlan(plan);
+
+                    if (build_plan != NULL) {
+                        double build_rows = build_plan->plan_rows;
+                        double build_width = (double)Max(build_plan->plan_width, 0);
+
+                        if (isfinite(build_rows) && build_rows >= 0.0) {
+                            if (!isfinite(features_v6.hash_join_input_rows_max) ||
+                                build_rows > features_v6.hash_join_input_rows_max)
+                                features_v6.hash_join_input_rows_max = build_rows;
+                        }
+                        if (isfinite(build_width)) {
+                            if (!isfinite(features_v6.hash_join_tuple_width_max) ||
+                                build_width > features_v6.hash_join_tuple_width_max)
+                                features_v6.hash_join_tuple_width_max = build_width;
+                        }
+                        if (isfinite(build_rows) && build_rows >= 0.0 && isfinite(build_width)) {
+                            double build_bytes = build_rows * build_width;
+
+                            if (!isfinite(features_v6.hash_join_input_bytes_max) ||
+                                build_bytes > features_v6.hash_join_input_bytes_max)
+                                features_v6.hash_join_input_bytes_max = build_bytes;
+                        }
+                    }
+                }
                 break;
             case T_Sort:
             case T_VecSort:
                 features.sort_nodes += 1.0;
+                features_v6.sort_nodes += 1.0;
                 ctx->has_memory_intensive_node = true;
-                if (isfinite(plan->plan_rows) && plan->plan_rows >= 0.0)
+                if (isfinite(plan->plan_rows) && plan->plan_rows >= 0.0) {
                     features.sort_input_rows = isfinite(features.sort_input_rows) ?
                         Max(features.sort_input_rows, plan->plan_rows) : plan->plan_rows;
+                    features_v6.sort_input_rows = isfinite(features_v6.sort_input_rows) ?
+                        Max(features_v6.sort_input_rows, plan->plan_rows) : plan->plan_rows;
+                }
                 features.sort_tuple_width = Max(features.sort_tuple_width,
                     (double)Max(plan->plan_width, 0));
+                features_v6.sort_tuple_width = Max(features_v6.sort_tuple_width,
+                    (double)Max(plan->plan_width, 0));
                 features.sort_key_count = Max(features.sort_key_count,
+                    (double)Max(((Sort *)node)->numCols, 0));
+                features_v6.sort_key_count = Max(features_v6.sort_key_count,
                     (double)Max(((Sort *)node)->numCols, 0));
                 break;
             case T_Agg:
             case T_VecAgg:
                 features.aggregate_nodes += 1.0;
+                features_v6.aggregate_nodes += 1.0;
                 ctx->has_memory_intensive_node = true;
+                {
+                    Agg *agg = (Agg *)node;
+                    Plan *input_plan = outerPlan(plan);
+
+                    if (agg->numGroups > 0) {
+                        double group_count = (double)agg->numGroups;
+
+                        if (!isfinite(features_v6.aggregate_group_count_max) ||
+                            group_count > features_v6.aggregate_group_count_max)
+                            features_v6.aggregate_group_count_max = group_count;
+                    }
+                    if (input_plan != NULL) {
+                        double input_rows = input_plan->plan_rows;
+                        double input_width = (double)Max(input_plan->plan_width, 0);
+
+                        if (isfinite(input_rows) && input_rows >= 0.0) {
+                            if (!isfinite(features_v6.aggregate_input_rows_max) ||
+                                input_rows > features_v6.aggregate_input_rows_max)
+                                features_v6.aggregate_input_rows_max = input_rows;
+                        }
+                        if (isfinite(input_rows) && input_rows >= 0.0 && isfinite(input_width)) {
+                            double input_bytes = input_rows * input_width;
+
+                            if (!isfinite(features_v6.aggregate_input_bytes_max) ||
+                                input_bytes > features_v6.aggregate_input_bytes_max)
+                                features_v6.aggregate_input_bytes_max = input_bytes;
+                        }
+                    }
+                }
                 break;
             case T_WindowAgg:
             case T_VecWindowAgg:
                 features.window_nodes += 1.0;
+                features_v6.window_nodes += 1.0;
                 ctx->has_memory_intensive_node = true;
+                {
+                    Plan *input_plan = outerPlan(plan);
+
+                    if (input_plan != NULL) {
+                        double input_rows = input_plan->plan_rows;
+                        double input_width = (double)Max(input_plan->plan_width, 0);
+
+                        if (isfinite(input_rows) && input_rows >= 0.0 && isfinite(input_width)) {
+                            double input_bytes = input_rows * input_width;
+
+                            if (!isfinite(features_v6.window_input_bytes_max) ||
+                                input_bytes > features_v6.window_input_bytes_max)
+                                features_v6.window_input_bytes_max = input_bytes;
+                        }
+                    }
+                }
                 break;
             default:
                 break;
@@ -431,6 +531,8 @@ static bool gs_amm_workmem_feature_walker(Node *node, GsAmmWorkMemFeatureContext
         if (isfinite(plan->plan_rows) && plan->plan_rows >= 0.0)
             ctx->max_plan_rows = Max(ctx->max_plan_rows, plan->plan_rows);
         features.max_plan_width = Max(features.max_plan_width,
+            (double)Max(plan->plan_width, 0));
+        features_v6.max_plan_width = Max(features_v6.max_plan_width,
             (double)Max(plan->plan_width, 0));
         ctx->max_plan_dop = Max(ctx->max_plan_dop, Max(plan->dop, 0));
         if (plan->parallel_enabled)
@@ -573,6 +675,91 @@ bool GsAmmBuildWorkMemFeaturesV5(QueryDesc *query_desc, MemTuneWorkMemFeaturesV5
     features.rows_width_log1p = isfinite(features.max_plan_rows_log10) ?
         log1p(Max(features.max_plan_rows_log10 * features.max_plan_width, 0.0)) : NAN;
     features.total_cost_log1p = log1p(Max(features.total_cost, 0.0));
+
+    *output_features = features;
+    gs_amm_release_feature_context(&ctx);
+    }
+    PG_CATCH();
+    {
+        GsAmmOperationEnd();
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    GsAmmOperationEnd();
+    return true;
+}
+
+bool GsAmmBuildWorkMemFeaturesV6(QueryDesc *query_desc, MemTuneWorkMemFeaturesV6 *output_features)
+{
+    GsAmmWorkMemFeatureContext ctx;
+    MemTuneWorkMemFeaturesV6 &features = ctx.features_v6;
+    PlannedStmt *planned_stmt;
+    bool relation_ok = true;
+    double relation_table_size_mb = 0.0;
+    double relation_index_size_mb = 0.0;
+
+    if (query_desc == NULL || output_features == NULL || query_desc->plannedstmt == NULL ||
+        query_desc->plannedstmt->planTree == NULL)
+        return false;
+    if (!GsAmmOperationBegin())
+        return false;
+
+    PG_TRY();
+    {
+    planned_stmt = query_desc->plannedstmt;
+    (void)memset(&ctx, 0, sizeof(ctx));
+    ctx.max_plan_rows = -1.0;
+    ctx.max_node_bytes = NAN;
+    ctx.total_plan_bytes = NAN;
+    features.involved_table_total_size_mb = NAN;
+    features.involved_index_total_size_mb = NAN;
+    features.table_size_log1p = NAN;
+    features.index_size_log1p = NAN;
+    features.total_cost_log1p = NAN;
+    features.max_plan_rows_log10 = NAN;
+    features.total_plan_bytes_log1p = NAN;
+    features.max_node_bytes_log1p = NAN;
+    features.sort_input_rows = NAN;
+    features.sort_tuple_width = NAN;
+    features.sort_input_bytes = NAN;
+    features.hash_join_input_rows_max = NAN;
+    features.hash_join_input_bytes_max = NAN;
+    features.hash_join_tuple_width_max = NAN;
+    features.aggregate_group_count_max = NAN;
+    features.aggregate_input_rows_max = NAN;
+    features.aggregate_input_bytes_max = NAN;
+    features.window_input_bytes_max = NAN;
+    exec_init_plan_tree_base(&ctx.base.base, query_desc->plannedstmt);
+    ctx.base.plannedStmt = query_desc->plannedstmt;
+    ctx.base.dnExec = false;
+
+    (void)gs_amm_workmem_feature_walker((Node *)planned_stmt->planTree, &ctx);
+    features.max_plan_rows_log10 = ctx.max_plan_rows >= 0.0 ?
+        log10(ctx.max_plan_rows + 1.0) : NAN;
+    features.total_cost = gs_amm_nonnegative_finite(planned_stmt->planTree->total_cost);
+    gs_amm_collect_relation_features(planned_stmt, &relation_table_size_mb,
+        &relation_index_size_mb, &features.table_count, &relation_ok);
+    if (features.table_count > 0.0 && relation_ok) {
+        features.involved_table_total_size_mb = relation_table_size_mb;
+        features.involved_index_total_size_mb = relation_index_size_mb;
+        features.table_size_log1p = log1p(Max(features.involved_table_total_size_mb, 0.0));
+        features.index_size_log1p = log1p(Max(features.involved_index_total_size_mb, 0.0));
+    } else if (features.table_count > 0.0) {
+        features.involved_table_total_size_mb = NAN;
+        features.involved_index_total_size_mb = NAN;
+        features.table_size_log1p = NAN;
+        features.index_size_log1p = NAN;
+    }
+    if (features.sort_nodes > 0.0 && isfinite(features.sort_input_rows) &&
+        isfinite(features.sort_tuple_width)) {
+        features.sort_input_bytes = features.sort_input_rows * features.sort_tuple_width;
+    }
+    features.total_cost_log1p = log1p(Max(features.total_cost, 0.0));
+    features.total_plan_bytes_log1p = isfinite(ctx.total_plan_bytes) ?
+        log1p(Max(ctx.total_plan_bytes, 0.0)) : NAN;
+    features.max_node_bytes_log1p = isfinite(ctx.max_node_bytes) ?
+        log1p(Max(ctx.max_node_bytes, 0.0)) : NAN;
 
     *output_features = features;
     gs_amm_release_feature_context(&ctx);

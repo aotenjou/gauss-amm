@@ -16,6 +16,7 @@ struct QueryDesc;
 typedef struct MemTuneWorkMemFeatures MemTuneWorkMemFeatures;
 typedef struct MemTuneWorkMemFeaturesV3 MemTuneWorkMemFeaturesV3;
 typedef struct MemTuneWorkMemFeaturesV5 MemTuneWorkMemFeaturesV5;
+typedef struct MemTuneWorkMemFeaturesV6 MemTuneWorkMemFeaturesV6;
 
 typedef enum GsAmmGranuleState {
     GS_AMM_GRANULE_BUFFER_ACTIVE = 0,
@@ -194,6 +195,7 @@ extern void GsAmmRecordNativeEligible(void);
 extern void GsAmmRecordNativeFailure(const char *reason);
 extern void GsAmmRecordNativeAdmission(const GsAmmDtreeDetail *detail, const GsAmmAdmissionResult *result);
 extern bool GsAmmBuildWorkMemFeaturesV5(QueryDesc *query_desc, MemTuneWorkMemFeaturesV5 *features);
+extern bool GsAmmBuildWorkMemFeaturesV6(QueryDesc *query_desc, MemTuneWorkMemFeaturesV6 *features);
 extern int GsAmmCurrentBackendGrantKB(void);
 extern uint64 GsAmmCurrentBackendGrantId(void);
 extern uint64 GsAmmCurrentBackendGrantBytes(void);
