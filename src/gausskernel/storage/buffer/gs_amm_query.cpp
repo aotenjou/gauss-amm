@@ -83,6 +83,7 @@ typedef struct GsAmmTpQueryState {
     uint64 pending_hit;
     uint64 pending_read;
     uint64 pending_queries;
+    uint64 pending_cpu_us;
     TimestampTz pending_since;
     uint64 start_cpu_us;
 } GsAmmTpQueryState;
@@ -161,7 +162,7 @@ static void gs_amm_flush_tp_usage(bool force)
     int usecs = 0;
     bool due;
 
-    if (state->pending_queries == 0)
+    if (state->pending_queries == 0 && state->pending_cpu_us == 0)
         return;
     now = GetCurrentTimestamp();
     if (state->pending_since != 0)
@@ -171,7 +172,12 @@ static void gs_amm_flush_tp_usage(bool force)
             (secs * 1000L + usecs / 1000L) >= GS_AMM_TP_FLUSH_INTERVAL_MS);
     if (!due)
         return;
-    GsAmmRecordTpBufferUsage(state->pending_hit, state->pending_read, state->pending_queries);
+    if (state->pending_cpu_us > 0) {
+        GsAmmRecordTpCpuUsage(state->pending_cpu_us);
+        state->pending_cpu_us = 0;
+    }
+    if (state->pending_queries > 0)
+        GsAmmRecordTpBufferUsage(state->pending_hit, state->pending_read, state->pending_queries);
     state->pending_hit = 0;
     state->pending_read = 0;
     state->pending_queries = 0;
@@ -1001,6 +1007,7 @@ bool GsAmmTpExecutorStart(QueryDesc *query_desc, int eflags)
         state->pending_hit = 0;
         state->pending_read = 0;
         state->pending_queries = 0;
+        state->pending_cpu_us = 0;
         state->pending_since = 0;
     }
     /* A low-rate backend may have fewer than the batch threshold in its
@@ -1030,18 +1037,21 @@ void GsAmmTpExecutorEnd(QueryDesc *query_desc, bool success)
     if (state->owner_query_desc != query_desc)
         return;
     now_cpu_us = gs_amm_self_cpu_us();
-    if (now_cpu_us > state->start_cpu_us)
-        GsAmmRecordTpCpuUsage(now_cpu_us - state->start_cpu_us);
+    if (now_cpu_us > state->start_cpu_us) {
+        if (state->pending_queries == 0 && state->pending_cpu_us == 0)
+            state->pending_since = GetCurrentTimestamp();
+        state->pending_cpu_us += now_cpu_us - state->start_cpu_us;
+    }
     if (state->active && u_sess->instr_cxt.pg_buffer_usage != NULL) {
         hit = u_sess->instr_cxt.pg_buffer_usage->shared_blks_hit;
         read = u_sess->instr_cxt.pg_buffer_usage->shared_blks_read;
-        if (state->pending_queries == 0)
+        if (state->pending_queries == 0 && state->pending_cpu_us == 0)
             state->pending_since = GetCurrentTimestamp();
         state->pending_hit += hit >= state->start_hit ? hit - state->start_hit : 0;
         state->pending_read += read >= state->start_read ? read - state->start_read : 0;
         state->pending_queries++;
-        gs_amm_flush_tp_usage(false);
     }
+    gs_amm_flush_tp_usage(false);
     gs_amm_clear_tp_query_state();
 }
 

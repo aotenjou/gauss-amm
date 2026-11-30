@@ -28,6 +28,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/timestamp.h"
+#include "utils/atomic.h"
 #include "utils/ammgranule.h"
 #include "utils/tuplesort.h"
 #include "ddes/dms/ss_dms_bufmgr.h"
@@ -54,6 +55,8 @@ int gs_amm_tp_buffer_miss_threshold_pct = 5;
 int gs_amm_ap_borrow_buffer_hit_guard_pct = 3;
 int gs_amm_tp_tps_decline_guard_pct = 3;
 int gs_amm_tp_cpu_pressure_threshold_pct = 60;
+static int g_amm_granule_shift = -1;
+static pg_atomic_uint32 g_amm_granule_busy = 0;
 int gs_amm_resize_granule_per_tick = 1;
 bool gs_amm_borrow_cold_granules = true;
 int gs_amm_restore_delay_ticks = 5;
@@ -901,6 +904,16 @@ static void gs_amm_init_granule_table(GsAmmSharedState *state)
     state->total_granules = total_granules;
     state->reserved_buffer_blocks = gs_amm_reserved_blocks();
     state->dynamic_first_buffer_id = dynamic_first_buffer;
+    g_amm_granule_shift = -1;
+    if (granule_blocks > 0 && (granule_blocks & (granule_blocks - 1)) == 0) {
+        int shift = 0;
+        int value = granule_blocks;
+        while (value > 1) {
+            value >>= 1;
+            shift++;
+        }
+        g_amm_granule_shift = shift;
+    }
 
     for (int i = 0; i < total_granules; i++) {
         GsAmmGranuleMeta *granule = &state->granules[i];
@@ -1123,6 +1136,15 @@ void GsAmmOperatorUnregister(GsAmmOperatorHandle *handle)
     (void)memset_s(handle, sizeof(*handle), 0, sizeof(*handle));
 }
 
+static inline int gs_amm_granule_id_for_buffer(int buf_id, int dynamic_first, int granule_blocks)
+{
+    int offset = buf_id - dynamic_first;
+
+    if (g_amm_granule_shift >= 0)
+        return offset >> g_amm_granule_shift;
+    return offset / granule_blocks;
+}
+
 bool GsAmmBufferIdIsInBufferGranule(int buf_id)
 {
     int dynamic_first = gs_amm_dynamic_first_buffer_id();
@@ -1136,6 +1158,7 @@ bool GsAmmBufferIdIsActive(int buf_id)
     int dynamic_first;
     int granule_id;
     GsAmmGranuleToken token;
+    int active_buffers;
 
     if (buf_id < 0)
         return false;
@@ -1150,7 +1173,18 @@ bool GsAmmBufferIdIsActive(int buf_id)
     if (buf_id < dynamic_first)
         return true; /* reserved zone is always ordinary SB cache */
 
-    granule_id = Min((buf_id - dynamic_first) / state->granule_blocks, state->total_granules - 1);
+    active_buffers = StrategyActiveBufferCount();
+    if (buf_id >= active_buffers)
+        return false;
+
+    /* In the common TP-only case no granule is being drained or reclaimed.
+     * The active region is contiguous, so every buffer below the active
+     * bound is an ordinary SB page.  Avoid the per-buffer granule lookup. */
+    if (pg_atomic_read_u32(&g_amm_granule_busy) == 0)
+        return true;
+
+    granule_id = Min(gs_amm_granule_id_for_buffer(buf_id, dynamic_first, state->granule_blocks),
+        state->total_granules - 1);
     token = gs_amm_read_granule_token(&state->granules[granule_id]);
     return token.state == GS_AMM_GRANULE_BUFFER_ACTIVE;
 }
@@ -1174,7 +1208,8 @@ bool GsAmmBufferIdGetActiveToken(int buf_id, GsAmmGranuleToken *token)
     if (buf_id < dynamic_first)
         return true;
 
-    granule_id = Min((buf_id - dynamic_first) / state->granule_blocks, state->total_granules - 1);
+    granule_id = Min(gs_amm_granule_id_for_buffer(buf_id, dynamic_first, state->granule_blocks),
+        state->total_granules - 1);
     *token = gs_amm_read_granule_token(&state->granules[granule_id]);
     return token->state == GS_AMM_GRANULE_BUFFER_ACTIVE;
 }
@@ -1197,7 +1232,8 @@ bool GsAmmBufferTokenIsActive(int buf_id, GsAmmGranuleToken token)
     if (buf_id < dynamic_first)
         return token.state == GS_AMM_GRANULE_BUFFER_ACTIVE;
 
-    granule_id = Min((buf_id - dynamic_first) / state->granule_blocks, state->total_granules - 1);
+    granule_id = Min(gs_amm_granule_id_for_buffer(buf_id, dynamic_first, state->granule_blocks),
+        state->total_granules - 1);
     GsAmmGranuleToken current = gs_amm_read_granule_token(&state->granules[granule_id]);
     matches = current.state == GS_AMM_GRANULE_BUFFER_ACTIVE &&
         token.state == GS_AMM_GRANULE_BUFFER_ACTIVE &&
@@ -1223,7 +1259,8 @@ bool GsAmmBufferIdIsDraining(int buf_id)
         return false;
 
     dynamic_first = state->dynamic_first_buffer_id;
-    granule_id = Min((buf_id - dynamic_first) / state->granule_blocks, state->total_granules - 1);
+    granule_id = Min(gs_amm_granule_id_for_buffer(buf_id, dynamic_first, state->granule_blocks),
+        state->total_granules - 1);
     token = gs_amm_read_granule_token(&state->granules[granule_id]);
     return token.state == GS_AMM_GRANULE_BUFFER_DRAINING;
 }
@@ -4183,6 +4220,8 @@ static void gs_amm_resize_core(int target_blocks, GsAmmResizeOutcome *out)
     int pending_retire_blocks = 0;
     bool drain_deferred = false;
 
+    pg_atomic_fetch_add_u32(&g_amm_granule_busy, 1);
+
     out->decision = "noop";
     out->reason = "none";
     out->target_blocks = target_blocks;
@@ -4243,6 +4282,7 @@ static void gs_amm_resize_core(int target_blocks, GsAmmResizeOutcome *out)
 
     out->active_blocks = gs_amm_current_active_buffer_blocks(state);
     out->pending_retire_blocks = Max(pending_retire_blocks, Max(out->active_blocks - target_blocks, 0));
+    pg_atomic_fetch_sub_u32(&g_amm_granule_busy, 1);
 }
 
 
