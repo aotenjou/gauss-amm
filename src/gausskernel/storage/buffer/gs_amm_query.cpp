@@ -162,7 +162,7 @@ static void gs_amm_flush_tp_usage(bool force)
     int usecs = 0;
     bool due;
 
-    if (state->pending_queries == 0 && state->pending_cpu_us == 0)
+    if (state->pending_queries == 0 && state->pending_cpu_us == 0 && state->pending_since == 0)
         return;
     now = GetCurrentTimestamp();
     if (state->pending_since != 0)
@@ -172,6 +172,12 @@ static void gs_amm_flush_tp_usage(bool force)
             (secs * 1000L + usecs / 1000L) >= GS_AMM_TP_FLUSH_INTERVAL_MS);
     if (!due)
         return;
+    if (state->start_cpu_us != 0) {
+        uint64 now_cpu_us = gs_amm_self_cpu_us();
+        if (now_cpu_us > state->start_cpu_us)
+            state->pending_cpu_us += now_cpu_us - state->start_cpu_us;
+        state->start_cpu_us = 0;
+    }
     if (state->pending_cpu_us > 0) {
         GsAmmRecordTpCpuUsage(state->pending_cpu_us);
         state->pending_cpu_us = 0;
@@ -1009,6 +1015,7 @@ bool GsAmmTpExecutorStart(QueryDesc *query_desc, int eflags)
         state->pending_queries = 0;
         state->pending_cpu_us = 0;
         state->pending_since = 0;
+        state->start_cpu_us = 0;
     }
     /* A low-rate backend may have fewer than the batch threshold in its
      * previous window.  Check the elapsed-time bound at the next query so
@@ -1017,7 +1024,10 @@ bool GsAmmTpExecutorStart(QueryDesc *query_desc, int eflags)
     state->owner_session = u_sess;
     state->owner_session_id = u_sess->session_id;
     state->owner_query_desc = query_desc;
-    state->start_cpu_us = gs_amm_self_cpu_us();
+    if (state->pending_since == 0)
+        state->pending_since = GetCurrentTimestamp();
+    if (state->start_cpu_us == 0)
+        state->start_cpu_us = gs_amm_self_cpu_us();
     state->active = u_sess->instr_cxt.pg_buffer_usage != NULL;
     if (state->active) {
         state->start_hit = u_sess->instr_cxt.pg_buffer_usage->shared_blks_hit;
@@ -1031,22 +1041,13 @@ void GsAmmTpExecutorEnd(QueryDesc *query_desc, bool success)
     GsAmmTpQueryState *state = &gs_amm_tp_query_state;
     uint64 hit;
     uint64 read;
-    uint64 now_cpu_us;
 
     (void)success;
     if (state->owner_query_desc != query_desc)
         return;
-    now_cpu_us = gs_amm_self_cpu_us();
-    if (now_cpu_us > state->start_cpu_us) {
-        if (state->pending_queries == 0 && state->pending_cpu_us == 0)
-            state->pending_since = GetCurrentTimestamp();
-        state->pending_cpu_us += now_cpu_us - state->start_cpu_us;
-    }
     if (state->active && u_sess->instr_cxt.pg_buffer_usage != NULL) {
         hit = u_sess->instr_cxt.pg_buffer_usage->shared_blks_hit;
         read = u_sess->instr_cxt.pg_buffer_usage->shared_blks_read;
-        if (state->pending_queries == 0 && state->pending_cpu_us == 0)
-            state->pending_since = GetCurrentTimestamp();
         state->pending_hit += hit >= state->start_hit ? hit - state->start_hit : 0;
         state->pending_read += read >= state->start_read ? read - state->start_read : 0;
         state->pending_queries++;
